@@ -1,0 +1,105 @@
+name: Sync Releases from Upstream
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: '上游仓库 (格式: owner/repo)'
+        required: true
+        default: 'tianlin/threekindoms'
+  schedule:
+    - cron: '0 3 * * *'
+
+# 防止定时运行和手动运行同时跑，避免两个进程同时创建同一个 release
+concurrency:
+  group: sync-releases-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync-releases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # schedule 事件没有 event.inputs，用 inputs context + 默认值兜底
+      - name: Resolve upstream
+        id: vars
+        env:
+          INPUT_REPO: ${{ inputs.upstream_repo }}
+        run: |
+          repo="${INPUT_REPO:-tianlin/threekindoms}"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+
+      - name: Sync tags from upstream
+        env:
+          UPSTREAM: ${{ steps.vars.outputs.repo }}
+        run: |
+          set -euo pipefail
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          # --force 保证上游改过指向的 tag 也能同步过来
+          git fetch --force upstream 'refs/tags/*:refs/tags/*'
+          git push --force origin 'refs/tags/*:refs/tags/*'
+
+      - name: Sync releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM: ${{ steps.vars.outputs.repo }}
+          TARGET: ${{ github.repository }}
+          TMP: ${{ runner.temp }}/release-sync
+        run: |
+          set -euo pipefail
+          mkdir -p "$TMP"
+
+          # 一次 API 拿全 tag_name / name / body / draft / prerelease，减少请求数
+          gh api --paginate "repos/${UPSTREAM}/releases?per_page=100" \
+            -q '.[] | @json' > "${TMP}/list.jsonl"
+
+          while IFS= read -r rel; do
+            [ -z "$rel" ] && continue
+            tag=$(jq -r '.tag_name' <<<"$rel")
+            title=$(jq -r '.name // .tag_name' <<<"$rel")
+            body=$(jq -r '.body // ""' <<<"$rel")
+            draft=$(jq -r '.draft' <<<"$rel")
+            prerelease=$(jq -r '.prerelease' <<<"$rel")
+
+            echo "==> 处理 release: $tag (draft=$draft, prerelease=$prerelease)"
+
+            if gh release view "$tag" --repo "$TARGET" >/dev/null 2>&1; then
+              echo "已存在，跳过：$tag"
+              continue
+            fi
+
+            safe=$(printf '%s' "$tag" | tr '/ ' '__')
+            work="${TMP}/${safe}"
+            notes="${TMP}/${safe}.notes.md"
+            mkdir -p "$work"
+            printf '%s' "$body" > "$notes"
+
+            if ! gh release download "$tag" --repo "$UPSTREAM" -D "$work"; then
+              echo "::warning::${tag} 附件下载失败或无附件"
+            fi
+
+            # 用数组保存文件名，避免空格/特殊字符被拆开
+            mapfile -d '' files < <(find "$work" -maxdepth 1 -type f -print0)
+
+            opts=()
+            [ "$draft" = "true" ] && opts+=(--draft)
+            [ "$prerelease" = "true" ] && opts+=(--prerelease)
+
+            gh release create "$tag" \
+              --repo "$TARGET" \
+              --verify-tag \
+              --title "$title" \
+              --notes-file "$notes" \
+              "${opts[@]}" \
+              "${files[@]}"
+          done < "${TMP}/list.jsonl"
